@@ -1,0 +1,229 @@
+# Fork-only: keeps this fork's `test` branch in step with upstream Revivedx/SavageWindRecomp `test` and, whenever
+# upstream `test` has moved to a commit that has no early build yet, builds the Windows release zip (`make dist`) and
+# the Linux x86_64 AppImage (`make appimage`) from it and publishes them as a pre-release `early-<N>` (N counts up).
+# Scheduled workflows only run from the default branch, so this file lives on main.
+#
+# Pushing upstream commits that touch .github/workflows/ needs a token with the "workflows" permission, which the
+# default GITHUB_TOKEN never has: add a SYNC_TOKEN secret (fine-grained PAT on this fork: Contents + Workflows
+# read/write). Without it the sync of such commits fails, and nothing is built until it works.
+# Early builds are unsigned (the signing key is the maintainers'), so SW Update never offers them, and SW Update
+# reads only upstream's releases anyway.
+name: Early build
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build and publish even if this upstream commit already has an early build
+        type: boolean
+        default: false
+      reset_test:
+        description: Force-reset this fork's test to upstream's when they have diverged (discards fork-only commits)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: early-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: Revivedx/SavageWindRecomp
+  UPSTREAM_BRANCH: test
+
+jobs:
+  sync:
+    if: github.repository != 'Revivedx/SavageWindRecomp'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.check.outputs.sha }}
+      build: ${{ steps.check.outputs.build }}
+      number: ${{ steps.check.outputs.number }}
+      prev_sha: ${{ steps.check.outputs.prev_sha }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+      - name: Pull upstream test into this fork's test
+        id: sync
+        env:
+          RESET: ${{ inputs.reset_test }}
+        run: |
+          git remote add upstream "https://github.com/$UPSTREAM.git"
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+          up=$(git rev-parse "upstream/$UPSTREAM_BRANCH")
+          fork=$(git ls-remote origin "refs/heads/$UPSTREAM_BRANCH" | cut -f1)
+          echo "upstream $UPSTREAM_BRANCH: $up, fork $UPSTREAM_BRANCH: ${fork:-none}"
+          if [ "$fork" = "$up" ]; then
+            echo "Fork's $UPSTREAM_BRANCH is up to date."
+          elif [ "$RESET" = true ]; then
+            git push --force origin "$up:refs/heads/$UPSTREAM_BRANCH"
+          elif ! git push origin "$up:refs/heads/$UPSTREAM_BRANCH"; then
+            # (no build either: the release is tagged on this commit, so it has to be in the fork)
+            echo "::error::Could not update this fork's $UPSTREAM_BRANCH to $up: it has diverged from upstream (run this" \
+                 "workflow by hand with reset_test), or the commits change .github/workflows/ and SYNC_TOKEN is missing."
+            exit 1
+          fi
+      - name: Is there anything new to build?
+        id: check
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          up=$(git rev-parse "upstream/$UPSTREAM_BRANCH")
+          tags=$(git ls-remote --tags origin 'refs/tags/early-*' | sed 's/\^{}$//')
+          last=$(echo "$tags" | sed -n 's|.*refs/tags/early-\([0-9][0-9]*\)$|\1|p' | sort -n | tail -1)
+          prev_sha=""
+          [ -n "$last" ] && prev_sha=$(echo "$tags" | awk -v t="refs/tags/early-$last" '$2 == t {s = $1} END {print s}')
+          build=true
+          if echo "$tags" | grep -q "^$up"; then
+            echo "$up already has an early build."
+            [ "$FORCE" = true ] || build=false
+          fi
+          version=$(git show "$up:runtime/ui/launcher.mm" | sed -n 's/^#define SAVAGEWIND_VERSION "\(.*\)"/\1/p')
+          {
+            echo "sha=$up"
+            echo "build=$build"
+            echo "number=$(( ${last:-0} + 1 ))"
+            echo "prev_sha=$prev_sha"
+            echo "version=$version"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  windows:
+    needs: sync
+    if: needs.sync.outputs.build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: LF line endings (the Makefile and shell scripts expect them)
+        shell: pwsh
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.sync.outputs.sha }}
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            make git zip unzip diffutils mingw-w64-ucrt-x86_64-clang mingw-w64-ucrt-x86_64-lld
+            mingw-w64-ucrt-x86_64-sdl3 mingw-w64-ucrt-x86_64-ffmpeg mingw-w64-ucrt-x86_64-vulkan-headers
+            mingw-w64-ucrt-x86_64-vulkan-loader mingw-w64-ucrt-x86_64-shaderc mingw-w64-ucrt-x86_64-spirv-tools
+            mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-nasm mingw-w64-ucrt-x86_64-python
+      # python.org CPython for the frozen generator (make gen-helper: prebuilt unicorn / capstone wheels)
+      - uses: actions/setup-python@v6
+        id: py
+        with:
+          python-version: '3.12'
+      - name: Cache the LGPL FFmpeg
+        uses: actions/cache@v4
+        with:
+          path: build/deps-win
+          key: deps-win-${{ hashFiles('tools/build_deps_windows.sh') }}
+      - name: Cache the zig download
+        uses: actions/cache@v4
+        with:
+          path: build/zig-dl
+          key: zig-dl-${{ hashFiles('tools/fetch_zig.sh') }}
+      - name: Dependencies (FFmpeg, generator helper, zig, FSR 4 DLLs)
+        env:
+          PY: ${{ steps.py.outputs.python-path }}
+        run: |
+          make deps-windows
+          make gen-helper GEN_PY="$(cygpath -u "$PY")"
+          tools/fetch_zig.sh
+          python3 tools/fetch_fsr_dlls.py
+      - name: make dist
+        run: |
+          # tools/pgo/runtime.profdata only fits the clang that wrote it: build plain if this clang can't read it.
+          clang --version | head -1
+          echo 'int main(void) { return 0; }' > "$RUNNER_TEMP/pgo_probe.c"
+          pgo=use
+          clang -O2 -fprofile-instr-use=tools/pgo/runtime.profdata -c "$RUNNER_TEMP/pgo_probe.c" -o "$RUNNER_TEMP/pgo_probe.o" \
+              || { pgo=; echo "::warning::This clang can't read tools/pgo/runtime.profdata: building without PGO."; }
+          make -j$(nproc) dist DIST_PGO=$pgo
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: build/dist/*.zip
+          if-no-files-found: error
+
+  linux:
+    needs: sync
+    if: needs.sync.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.sync.outputs.sha }}
+      - name: make appimage
+        run: make appimage ARCH=x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: build/dist/*.AppImage
+          if-no-files-found: error
+
+  release:
+    needs: [sync, windows, linux]
+    # The Windows zip is required; the AppImage is attached when its build worked.
+    if: always() && needs.sync.outputs.build == 'true' && needs.windows.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Publish early-${{ needs.sync.outputs.number }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.sync.outputs.sha }}
+          PREV: ${{ needs.sync.outputs.prev_sha }}
+          N: ${{ needs.sync.outputs.number }}
+          VERSION: ${{ needs.sync.outputs.version }}
+          LINUX: ${{ needs.linux.result }}
+        run: |
+          short=${SHA:0:7}
+          # (asset names: the version plus the early build's number, so two early builds of one version differ)
+          for f in assets/*; do
+            mv "$f" "assets/$(basename "$f" | sed "s/$VERSION/$VERSION-early.$N/")"
+          done
+          ls -l assets
+          {
+            echo "Automatic, untested build of upstream [\`$UPSTREAM_BRANCH\` at $short](https://github.com/$UPSTREAM/commit/$SHA) (version $VERSION)."
+            echo
+            echo "Unsigned: SW Update does not offer it. Extract it to a new folder, or over a copy of your install."
+            if [ "$LINUX" != success ]; then
+              echo
+              echo "The Linux AppImage build failed for this commit; only the Windows zip is attached."
+            fi
+            if [ -n "$PREV" ] && [ "$PREV" != "$SHA" ]; then
+              echo
+              echo "### Changes since the previous early build"
+              echo
+              gh api "repos/$UPSTREAM/compare/$PREV...$SHA" \
+                  --jq '.commits[] | "- \(.commit.message | split("\n")[0]) (\(.sha[0:7]))"' \
+                  || echo "(commit list unavailable: [compare](https://github.com/$UPSTREAM/compare/$PREV...$SHA))"
+            fi
+          } > notes.md
+          # (the tag goes on upstream's commit, which the sync job pushed to this fork's test: the next run finds it
+          #  there and skips the commit)
+          gh release create "early-$N" assets/* --repo "$GITHUB_REPOSITORY" --target "$SHA" \
+              --prerelease --latest=false --title "Early build $N ($VERSION, $short)" --notes-file notes.md
